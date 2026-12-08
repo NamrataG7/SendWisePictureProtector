@@ -197,11 +197,6 @@ class MainActivity : AppCompatActivity() {
      */
     private fun isKeyboardEnabled(): Boolean {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        val enabledInputMethods = Settings.Secure.getString(
-            contentResolver,
-            Settings.Secure.ENABLED_INPUT_METHODS
-        ) ?: ""
-
-        return enabledInputMethods.contains(packageName)
+        return imm.enabledInputMethodList.any { it.packageName == packageName }
     }
 }

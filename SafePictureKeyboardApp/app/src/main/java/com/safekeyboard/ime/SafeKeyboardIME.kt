@@ -318,7 +318,7 @@ class SafeKeyboardIME : InputMethodService(), KeyboardView.OnKeyboardActionListe
 
         // --- Image attach & protect: wire the attach button ---
         root.findViewById<View?>(R.id.btn_attach_image)?.setOnClickListener {
-            ImageHandoff.listener = { uri -> handlePickedImage(uri) }
+            ImageHandoff.listener = { bitmap -> handlePickedImage(bitmap) }
             val intent = Intent(this, ImagePickerActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             try {
@@ -1058,23 +1058,11 @@ class SafeKeyboardIME : InputMethodService(), KeyboardView.OnKeyboardActionListe
      * hops back to Main to either show the decision overlay (if sensitive)
      * or insert the image directly (if not).
      */
-    private fun handlePickedImage(uri: Uri?) {
-        if (uri == null) return
+    private fun handlePickedImage(bitmap: Bitmap?) {
+        if (bitmap == null) return
 
         serviceScope.launch(Dispatchers.Default) {
             try {
-                val bitmap = ImageBlurUtils.decodeAndDownscale(this@SafeKeyboardIME, uri)
-                if (bitmap == null) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(
-                            this@SafeKeyboardIME,
-                            R.string.toast_analysis_failed,
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    return@launch
-                }
-
                 val result = nsfwClassifier.classify(bitmap)
 
                 withContext(Dispatchers.Main) {

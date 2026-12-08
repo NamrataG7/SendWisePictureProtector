@@ -51,7 +51,7 @@ object ImageBlurUtils {
             // Final safety clamp in case inSampleSize rounding left us over maxDim.
             clampToMaxDim(decoded, maxDim)
         } catch (e: Exception) {
-            e.printStackTrace()
+            android.util.Log.e("ImageBlurUtils", "decodeAndDownscale failed for $uri", e)
             null
         }
     }
