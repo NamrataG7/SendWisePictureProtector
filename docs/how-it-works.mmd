@@ -1,0 +1,43 @@
+flowchart TD
+    Start([Child types / attaches image in any messaging app]):::entry
+
+    subgraph TextFlow["Text risk detection (inherited from SendWise)"]
+        T1["Text buffered in RAM (&le;500 chars)"]
+        T2["On-device hybrid analysis:<br/>Random Forest + slur triggers + lexicon"]
+        T3{"Risk detected?"}
+        T4["Full-screen warning overlay:<br/>Edit Message / Continue"]
+        T5["Insert / send text as chosen"]
+        T1 --> T2 --> T3
+        T3 -->|No| T5
+        T3 -->|Yes| T4 --> T5
+    end
+
+    subgraph ImageFlow["Image nudity detection + blur (new in this fork)"]
+        I1["Tap image-attach button in keyboard strip"]
+        I2["ImagePickerActivity launches system picker"]
+        I3["Decode picked image to Bitmap<br/>(synchronously, before picker activity finishes)"]
+        I4["NsfwImageClassifier: on-device TFLite<br/>MobileNetV2, 5-class softmax"]
+        I5{"porn + hentai + sexy<br/>&ge; 0.5 threshold?"}
+        I6["ImageBlurUtils: stack-blur downscaled copy"]
+        I7["Image Warning overlay:<br/>Keep Blurred / Send Original / Discard"]
+        I8["Insert original image directly"]
+        I9["Insert chosen image via<br/>commitContent() (clipboard fallback)"]
+        I1 --> I2 --> I3 --> I4 --> I5
+        I5 -->|No| I8
+        I5 -->|Yes| I6 --> I7 --> I9
+        I8 --> I9
+    end
+
+    Start --> T1
+    Start --> I1
+
+    T5 --> Meta
+    I9 --> Meta
+
+    Meta["Log metadata only:<br/>category, severity, action, timestamp, user_id_hash<br/>(never text content, never image bytes)"]:::privacy
+    Meta -->|TLS 1.3| Backend[("Backend<br/>Vercel + Redis")]
+    Backend --> Dashboard["Parental Dashboard<br/>(Next.js + Supabase)<br/>aggregated incident trends"]:::dashboard
+
+    classDef entry fill:#049fd9,stroke:#005073,color:white
+    classDef privacy fill:#6cc04a,stroke:#005073,color:white
+    classDef dashboard fill:#005073,stroke:#049fd9,color:white
