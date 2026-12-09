@@ -40,16 +40,17 @@ The image-classification path ships with a **real, bundled** `.tflite` model (`S
 | Component | Status |
 |---|---|
 | Parental dashboard (Next.js/TypeScript) | ✅ `npx tsc --noEmit` passes clean — verified both locally and in CI |
-| Android app (Kotlin/Gradle) | ✅ **Builds successfully in CI** — [Build APK workflow](https://github.com/NamrataG7/SendWisePictureProtector/actions/workflows/build-apk.yml) compiles the full app (IME, new image-blur feature, NSFW classifier, FileProvider) via real JDK 21 + Android SDK + Gradle on every push to `main`. Latest debug APK: Actions tab → latest successful run → Artifacts → `SendWise-debug-apk`. Not yet installed/run on a physical device or emulator — compiling cleanly is necessary but not sufficient; see "Not yet verified" below. |
-| NSFW image classifier | ✅ Real MIT-licensed TFLite model bundled and verified (input/output tensor shapes inspected directly against the shipped binary) |
+| Android app (Kotlin/Gradle) | ✅ **Builds successfully in CI** — [Build APK workflow](https://github.com/NamrataG7/SendWisePictureProtector/actions/workflows/build-apk.yml) compiles the full app (IME, image-blur feature, NSFW classifier, FileProvider) via real JDK 21 + Android SDK + Gradle on every push to `main`. Latest debug APK: Actions tab → latest successful run → Artifacts → `SendWise-debug-apk`. |
+| On-device image detection + blur | ✅ **Verified end-to-end on an Android emulator (API 34)**: the NSFW classifier correctly flagged a test image (`isSensitive=true`, `label=sexy`), the stack-blur was applied, and the 3-way decision overlay (Keep Blurred / Send Original / Discard) rendered and functioned correctly. Requires the overlay (`SYSTEM_ALERT_WINDOW`) permission — see [Grant Overlay Permission](#grant-overlay-permission-required). |
+| NSFW image classifier | ✅ Real MIT-licensed TFLite model bundled and verified (input/output tensor shapes inspected directly against the shipped binary, and classification confirmed correct on a real test image) |
 | Text toxicity model | Inherited from SendWise, unmodified |
 | Legal/compliance review | ❌ Not done. Before any public distribution (Play Store, public release), have this reviewed against local parental-monitoring-app regulations, disclosure/consent requirements for the monitored device, and app store policy for safety/monitoring apps. |
 
-### Not yet verified (compiles ≠ correct at runtime)
+### Known issues / not yet fully verified
 
-- **On-device behavior**: no emulator/physical device run has happened. Install the debug APK from the CI artifact and manually test: enable the keyboard, open a messaging app, tap the attach-image button, pick an explicit vs. a normal image, confirm blur + overlay + commitContent/clipboard insertion all work as designed.
+- **System Photo Picker reliability**: on at least one emulator image, `MediaStore.ACTION_PICK_IMAGES` returned content URIs that could not be read (`SecurityException`, backing Photo Picker module disabled on that image) — this appears to be an environment-specific limitation rather than an app bug, but the real device picker flow should be re-verified on a physical device or a Play-enabled emulator before relying on it. If this recurs, the `ImageBlurUtils.decodeAndDownscale` failure is now handled defensively (fails open, no crash) rather than silently losing the image.
 - **`commitContent` host-app support**: only a subset of apps (Gboard-compatible messaging apps) support `InputConnection.commitContent()`; verify the clipboard fallback path actually works in your target apps (WhatsApp, Instagram, SMS).
-- **NSFW classifier accuracy on real images**: the bundled model reports ~92% validation accuracy on its own (upstream) test set — not independently re-validated against this app's actual use cases/image distribution.
+- **NSFW classifier accuracy on real images**: the bundled model reports ~92% validation accuracy on its own (upstream) test set — not independently re-validated against this app's actual use cases/image distribution at scale (one correct classification has been manually confirmed; broader testing recommended before production use).
 - **Parental dashboard deployment**: Vercel/Supabase/Redis env vars are not configured in this environment; the dashboard type-checks but has not been deployed or connected to a live device.
 
 ---
@@ -73,7 +74,9 @@ The image-classification path ships with a **real, bundled** `.tflite` model (`S
 
 ![SendWise end-to-end flow](docs/how-it-works.png)
 
-1. Child types on the SendWise keyboard in any messaging app.
+### Text risk detection (inherited from SendWise)
+
+1. Child types on the SendWiseKeyboard in any messaging app.
 2. Text is buffered in RAM (≤500 chars) and analyzed on-device by a hybrid detector (Random Forest classifier + hardcoded slur triggers + lexicon fallback).
 3. When risk is detected, a full-screen **warning overlay** appears with two choices: **Edit Message** or **Continue**.
 4. Only behavioral metadata — category, severity, action taken, timestamp, anonymous user hash — is sent to the backend over TLS 1.3.
@@ -91,6 +94,24 @@ The image-classification path ships with a **real, bundled** `.tflite` model (`S
 
 **Severity levels:** high · medium · low
 
+### Image nudity detection + blur (new in this fork)
+
+1. Child taps the **image-attach button** (top-left of the keyboard's suggestion strip) while typing in any messaging app.
+2. The keyboard launches a transparent, no-UI picker Activity (`ImagePickerActivity`) — IMEs cannot start an activity-for-result directly, so this activity exists purely to host the system image picker and hand the result back to the keyboard.
+3. The picked image is decoded to a `Bitmap` **synchronously, inside that picker activity, before it finishes** — this matters because the picker's read permission grant is tied to the activity's lifetime; decoding later/async in the keyboard service risks the grant already being revoked.
+4. The decoded bitmap is classified **entirely on-device** by `NsfwImageClassifier` using a bundled MobileNetV2 TFLite model (`nsfw_classifier.tflite`, sourced from [GantMan/nsfw_model](https://github.com/GantMan/nsfw_model), MIT-licensed) — no image ever leaves the device, no cloud inference, no network call.
+5. The model outputs 5-class probabilities (`drawings, hentai, neutral, porn, sexy`). The image is flagged **sensitive** when `porn + hentai + sexy` probability mass is `≥ 0.5` (configurable).
+6. **If flagged:** a dependency-free stack-blur (`ImageBlurUtils`, no RenderScript) is applied to a downscaled copy, and a full-screen **Image Warning overlay** appears showing the blurred preview with three choices:
+   - **Keep Blurred** — inserts the blurred image into the chat
+   - **Send Original** — inserts the unblurred image (disabled entirely when a supervised/parental-consent child profile has moderation enabled — the child cannot bypass the blur in that mode)
+   - **Discard** — cancels, nothing is inserted
+7. **If not flagged:** the original image is inserted directly, no interruption.
+8. The chosen image is committed into the focused text field via `InputConnectionCompat.commitContent()` (works in Gboard-compatible messaging apps), with a clipboard-paste fallback for apps that don't support rich content commit.
+9. Same privacy rule as text: only metadata (category `sensitive_image`, severity, action — `edited` / `sent_anyway` / `cancelled`) is logged to the parent dashboard. **The image itself is never uploaded, stored, or logged — only the moderation decision.**
+10. If the model asset is ever missing or fails to load, the classifier **fails open** (treats the image as non-sensitive) rather than blocking the user or crashing.
+
+See `MODEL_CARD_NSFW.md` (bundled at `SafePictureKeyboardApp/app/src/main/assets/models/MODEL_CARD_NSFW.md`) for verified tensor shapes, class order, and decision-logic details.
+
 ---
 
 ## Installation
@@ -105,7 +126,7 @@ The image-classification path ships with a **real, bundled** `.tflite` model (`S
 
 ### Step 2 — Download the APK for the child device
 
-1. Go to **https://github.com/NamrataG7/SendWise/actions**.
+1. Go to **https://github.com/NamrataG7/SendWisePictureProtector/actions**.
 2. Click the most recent green ✅ **Build APK** run.
 3. Scroll to the bottom → **Artifacts** section → download **`SendWise-debug-apk`** (a `.zip`).
 4. Unzip to obtain `app-debug.apk`.
@@ -183,16 +204,20 @@ If the warning still doesn't appear as a full-screen popup after granting these,
 
 ### On the child device
 
-- Type normally in any messenger. SendWise autocompletes and behaves like a regular keyboard.
+- Type normally in any messenger. SendWiseKeyboard autocompletes and behaves like a regular keyboard.
 - When risky language is detected before send:
   - A **suggestion-strip banner** turns red with the category and severity.
   - A **full-screen warning popup** appears (if overlay permission is granted).
   - The child taps **Edit Message** (revise) or **Continue** (send anyway).
-- Both choices are logged to the parent dashboard.
+- To send a picture, tap the **image icon** in the keyboard's suggestion strip:
+  - Pick a photo in the system picker.
+  - If it's flagged as sensitive, a **blur warning overlay** appears with **Keep Blurred / Send Original / Discard**.
+  - Otherwise the photo is inserted immediately, no interruption.
+- All choices (text and image) are logged to the parent dashboard as metadata only.
 
 ### On the parent dashboard
 
-- **Home page** → incident feed with per-message cards, category filters, critical alerts banner, and CSV export.
+- **Home page** → incident feed with per-message/per-image cards, category filters (including `sensitive_image`), critical alerts banner, and CSV export.
 - **View Insights** → 4-chart aggregated view: 30-day trend, category distribution, severity donut, edited-vs-sent ratio.
 - **Unlink Device** → detach a linked child at any time. Also wipes their incident history.
 - **Sign out** → top-right corner.
@@ -205,10 +230,10 @@ If the warning still doesn't appear as a full-screen popup after granting these,
 |---|---|
 | Multi-parent auth | Supabase-backed sign-up and login |
 | Multi-child pairing | Link multiple child devices per parent account |
-| Live incident feed | Real-time updates from child's SendWiseKeyboard |
-| Category filters | Filter by harassment, threats, hate speech, sexual content, self-harm |
+| Live incident feed | Real-time updates from child's SendWiseKeyboard (text + image incidents) |
+| Category filters | Filter by harassment, threats, hate speech, sexual content, self-harm, and `sensitive_image` |
 | Critical alerts banner | Prominent alert for high-severity incidents |
-| Redacted content view | Displays "Message content is private" — no text ever shown |
+| Redacted content view | Displays "Message content is private" — no text or image content ever shown |
 | CSV export | Metadata-only report for record-keeping |
 | Behavioral insights | 30-day trend, category distribution, severity breakdown, action ratio |
 | Unlink device | One-click detach + history wipe |
@@ -222,11 +247,12 @@ Enforced at every layer:
 
 | Layer | Enforcement |
 |---|---|
-| Android buffer | 500-char RAM buffer, cleared after inference |
+| Android buffer | 500-char RAM buffer (text), cleared after inference |
 | Sensitive fields | Skipped entirely — passwords, PINs, email/URI fields, banking/UPI apps |
-| Network payload | Never includes text/message/content fields |
+| Image classification | Runs entirely on-device via bundled TFLite model — no image upload, no cloud inference, image bytes never logged |
+| Network payload | Never includes text/message/content fields, and never includes image bytes |
 | Server ingest | `/api/violations` rejects any payload with `text`, `message`, or `content` fields |
-| Server storage | Only metadata: `user_id_hash`, `timestamp`, `category`, `severity`, `action`, `session_id` |
+| Server storage | Only metadata: `user_id_hash`, `timestamp`, `category` (including `sensitive_image`), `severity`, `action`, `session_id` |
 | Dashboard UI | Renders only metadata + shield-icon redaction notice |
 | Transport | HTTPS + TLS 1.3 preferred (TLS 1.2 fallback) |
 | Identity | `user_id_hash = SHA-256(Android_ID + per-device Keystore-backed random salt)` |
@@ -246,8 +272,8 @@ Enforced at every layer:
 ### Local setup
 
 ```bash
-git clone https://github.com/NamrataG7/SendWise.git
-cd SendWise
+git clone https://github.com/NamrataG7/SendWisePictureProtector.git
+cd SendWisePictureProtector
 
 # Dashboard
 cd parental-dashboard
@@ -256,19 +282,29 @@ cp .env.example .env.local  # fill in Supabase + Redis credentials
 npm run dev                 # http://localhost:3000
 
 # Android
-cd ../SafeKeyboardApp
+cd ../SafePictureKeyboardApp
 ./gradlew assembleDebug     # apk output: app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ### Repository structure
 
 ```
-SendWise/
-├── SafeKeyboardApp/          # Android IME (Kotlin)
+SendWisePictureProtector/
+├── SafePictureKeyboardApp/   # Android IME (Kotlin) — text risk detection (inherited)
+│                             #   + on-device image nudity detection/blur (new in this fork)
+│   └── app/src/main/java/com/safekeyboard/
+│       ├── ime/              # SafeKeyboardIME, SendIntentDetector
+│       ├── media/            # NsfwImageClassifier, ImageBlurUtils, ImageHandoff (new)
+│       ├── nlp/               # ToxicityAnalyzer, EnhancedToxicityAnalyzer (inherited)
+│       ├── ui/                # MainActivity, ImagePickerActivity, WarningOverlayManager,
+│       │                      #   ImageWarningOverlayManager (new), SettingsActivity
+│       ├── network/           # ViolationLogger (metadata-only)
+│       └── utils/             # PreferencesManager
 ├── parental-dashboard/       # Next.js 14 web app
-├── model_training/           # Python trainer + dataset
+├── model_training/           # Python trainer + dataset (text toxicity model)
 ├── shared/detection-library/ # Auxiliary JS detectors
 ├── docs/                     # Diagrams & assets
+├── THIRD_PARTY_LICENSES/     # Upstream licenses for bundled models (e.g. nsfw_model)
 ├── .github/workflows/        # APK build CI
 ├── README.md
 ├── CONTRIBUTING.md
